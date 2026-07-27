@@ -68,6 +68,17 @@ const CONFIG = {
   },
   TEXT_SOGEI: '送迎',
   TEXT_ZAI: '在',
+
+  // 週間表（④ 週間表を作成）: 行＝生徒 / 列＝曜日 / 出席○・欠席空欄。
+  // カリキュラムとタブレットを曜日ごとに施設全体で交互提供する前提。
+  WEEKLY: {
+    SHEET_PREFIX: '週間',                     // 生成シート名の接頭辞（例: 週間 7月20日〜）
+    DAYS: 6,                                   // 月〜土=6（日曜も含めるなら7）
+    ACTIVITIES: ['カリキュラム', 'タブレット'], // 交互に提供する活動
+    ACTIVITY_COLORS: ['#fce5cd', '#cfe2f3'],   // 活動帯の色（ACTIVITIESと対応）
+    START_ACTIVITY_INDEX: 0,                   // 週初日(月)の活動: 0=カリキュラム, 1=タブレット
+    TEXT_PRESENT: '○',                        // 出席マーク（欠席は空欄）
+  },
 };
 
 //============================================================================
@@ -81,6 +92,8 @@ function onOpen() {
     .addItem('① 初期セットアップ（HUGコピペ・テンプレート作成）', 'setupWorkbook')
     .addItem('② 日別シートを作成（HUG取込）', 'createDailySheetFromHug')
     .addItem('③ タイムラインを更新（このシート）', 'redrawTimelineForActiveSheet')
+    .addSeparator()
+    .addItem('④ 週間表を作成（出席＋カリキュラム/タブレット）', 'createWeeklySheet')
     .addToUi();
 }
 
@@ -491,6 +504,215 @@ function readStaffNames_(sheet, axis, studentLabel) {
   return sheet.getRange(first, CONFIG.TL.NAME_COL, last - first + 1, 1).getValues()
     .map(function (r) { return String(r[0] == null ? '' : r[0]).trim(); })
     .filter(function (v) { return v && !isSectionLabel_(v); });
+}
+
+//============================================================================
+// ④ 週間表の作成（出席＋カリキュラム/タブレット交互）
+//============================================================================
+
+/**
+ * 対象週（月曜〜）の各「日別シート」から出席（＝その日の生徒）を集約し、
+ * 行＝生徒 / 列＝曜日 の週間表シートを作成する。
+ * カリキュラムとタブレットは曜日ごとに施設全体で交互（CONFIG.WEEKLY で調整）。
+ */
+function createWeeklySheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ui = SpreadsheetApp.getUi();
+  const tz = ss.getSpreadsheetTimeZone();
+
+  // 対象週の月曜日を尋ねる（空欄なら今週の月曜）
+  const defaultMonday = getMondayOfWeek_(new Date());
+  const res = ui.prompt('週間表を作成',
+    '対象週の「月曜日」の日付を入力してください（例: ' +
+      Utilities.formatDate(defaultMonday, tz, 'yyyy/MM/dd') + '）。\n' +
+      '空欄なら今週（' + Utilities.formatDate(defaultMonday, tz, 'M月d日') + '〜）で作成します。',
+    ui.ButtonSet.OK_CANCEL);
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+
+  let monday = defaultMonday;
+  const input = res.getResponseText().trim();
+  if (input) {
+    const parsed = parseDateInput_(input);
+    if (!parsed) {
+      ui.alert('日付を読み取れません',
+        '「2026/07/20」や「7/20」のような形式で入力してください。', ui.ButtonSet.OK);
+      return;
+    }
+    monday = getMondayOfWeek_(parsed);
+  }
+
+  // 曜日ぶんの日付を作り、各日の日別シートから生徒（＝出席）を集約する
+  const weekDates = [];
+  for (let i = 0; i < CONFIG.WEEKLY.DAYS; i++) {
+    weekDates.push(new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i, 12));
+  }
+
+  const presenceByDay = [];  // 各曜日の { 正規化名: true } 出席マップ
+  const orderedNames = [];   // 表示順の生徒名（初出順）
+  const seen = {};
+  let foundAnyDay = false;
+  weekDates.forEach(function (d) {
+    const dailyName = Utilities.formatDate(d, tz, CONFIG.DAILY_NAME_FORMAT);
+    const daySheet = ss.getSheetByName(dailyName);
+    const map = {};
+    if (daySheet) {
+      foundAnyDay = true;
+      readStudentNames_(daySheet).forEach(function (nm) {
+        const norm = normalizeName_(nm);
+        if (!norm) return;
+        map[norm] = true;
+        if (!seen[norm]) { seen[norm] = true; orderedNames.push(nm); }
+      });
+    }
+    presenceByDay.push(map);
+  });
+
+  if (!foundAnyDay) {
+    const proceed = ui.alert('日別シートが見つかりません',
+      'この週（' + Utilities.formatDate(monday, tz, 'M月d日') + '〜）の日別シートが\n' +
+      '1つも見つかりませんでした。空の週間表を作成しますか？（あとで手入力できます）',
+      ui.ButtonSet.YES_NO);
+    if (proceed !== ui.Button.YES) return;
+  }
+
+  // シート作成（既存があれば作り直し確認）
+  const sheetName = CONFIG.WEEKLY.SHEET_PREFIX + ' ' +
+    Utilities.formatDate(monday, tz, 'M月d日') + '〜';
+  const existing = ss.getSheetByName(sheetName);
+  if (existing) {
+    const r = ui.alert('シートの作り直し',
+      '「' + sheetName + '」は既に存在します。削除して作り直しますか？\n' +
+      '（既存シートへの手入力内容は失われます）',
+      ui.ButtonSet.YES_NO);
+    if (r !== ui.Button.YES) return;
+    ss.deleteSheet(existing);
+  }
+  const sheet = ss.insertSheet(sheetName);
+  ss.setActiveSheet(sheet);
+  ss.moveActiveSheet(1);
+
+  writeWeeklyGrid_(sheet, weekDates, orderedNames, presenceByDay, tz);
+
+  ss.toast('「' + sheetName + '」を作成しました。' +
+    (foundAnyDay ? '' : '（対象週の日別シートが無いため空です）'), '週間表', 8);
+}
+
+/**
+ * 日別シートから生徒名（＝その日の出席者）を読む。
+ * 調整テーブルの区分「生徒」を優先し、無ければ【生徒】帯の下のA列で代替する。
+ */
+function readStudentNames_(sheet) {
+  const marker = findAdjustMarker_(sheet);
+  if (marker) {
+    const names = readAdjustEntries_(sheet, marker)
+      .filter(function (en) { return en.kubun === CONFIG.KUBUN_STUDENT; })
+      .map(function (en) { return en.name; });
+    if (names.length > 0) return names;
+  }
+  // フォールバック: 【生徒】帯の下（A列）を読む
+  const studentLabel = findCellInNameCol_(sheet, CONFIG.SECTION_STUDENT);
+  if (!studentLabel) return [];
+  const first = studentLabel.getRow() + 1;
+  const last = sheet.getLastRow();
+  if (last < first) return [];
+  return sheet.getRange(first, CONFIG.TL.NAME_COL, last - first + 1, 1).getValues()
+    .map(function (r) { return String(r[0] == null ? '' : r[0]).trim(); })
+    .filter(function (v) { return v && !isSectionLabel_(v); });
+}
+
+/** 週間表シートに、ヘッダー・活動帯・生徒×曜日の出席グリッドを描画する */
+function writeWeeklyGrid_(sheet, weekDates, orderedNames, presenceByDay, tz) {
+  const w = CONFIG.WEEKLY;
+  const days = weekDates.length;
+  const WDAY = ['日', '月', '火', '水', '木', '金', '土'];
+  const nameCol = 1;
+  const firstDayCol = 2;
+
+  const titleRow = 1;
+  const headerRow = 2;
+  const activityRow = 3;
+  const firstDataRow = 4;
+
+  // タイトル
+  sheet.getRange(titleRow, nameCol).setValue(
+    Utilities.formatDate(weekDates[0], tz, 'yyyy年M月d日') + '週　週間予定表（' +
+    w.ACTIVITIES.join('／') + '）')
+    .setFontWeight('bold').setFontSize(13);
+
+  // 曜日＋日付ヘッダー
+  sheet.getRange(headerRow, nameCol).setValue('名前')
+    .setFontWeight('bold').setBackground(CONFIG.COLOR.HEADER)
+    .setHorizontalAlignment('center');
+  const headerVals = weekDates.map(function (d) {
+    return WDAY[d.getDay()] + '\n' + Utilities.formatDate(d, tz, 'M/d');
+  });
+  sheet.getRange(headerRow, firstDayCol, 1, days).setValues([headerVals])
+    .setFontWeight('bold').setBackground(CONFIG.COLOR.HEADER)
+    .setHorizontalAlignment('center').setWrap(true);
+
+  // 活動帯（曜日ごとにカリキュラム/タブレットを交互）
+  sheet.getRange(activityRow, nameCol).setValue('活動')
+    .setFontWeight('bold').setBackground(CONFIG.COLOR.BAND)
+    .setHorizontalAlignment('center');
+  const actVals = [];
+  const actColors = [];
+  for (let i = 0; i < days; i++) {
+    const ai = (w.START_ACTIVITY_INDEX + i) % w.ACTIVITIES.length;
+    actVals.push(w.ACTIVITIES[ai]);
+    actColors.push(w.ACTIVITY_COLORS[ai % w.ACTIVITY_COLORS.length]);
+  }
+  sheet.getRange(activityRow, firstDayCol, 1, days)
+    .setValues([actVals]).setBackgrounds([actColors])
+    .setFontWeight('bold').setHorizontalAlignment('center').setWrap(true);
+
+  // 生徒ごとの出席グリッド
+  if (orderedNames.length > 0) {
+    ensureRows_(sheet, firstDataRow + orderedNames.length - 1);
+    sheet.getRange(firstDataRow, nameCol, orderedNames.length, 1)
+      .setValues(orderedNames.map(function (nm) { return [nm]; }));
+
+    const gridVals = orderedNames.map(function (nm) {
+      const norm = normalizeName_(nm);
+      const row = [];
+      for (let c = 0; c < days; c++) row.push(presenceByDay[c][norm] ? w.TEXT_PRESENT : '');
+      return row;
+    });
+    sheet.getRange(firstDataRow, firstDayCol, orderedNames.length, days)
+      .setValues(gridVals).setHorizontalAlignment('center');
+  }
+
+  // 罫線・体裁
+  const lastRow = orderedNames.length > 0 ? firstDataRow + orderedNames.length - 1 : activityRow;
+  sheet.getRange(headerRow, nameCol, lastRow - headerRow + 1, days + 1)
+    .setBorder(true, true, true, true, true, true, CONFIG.COLOR.BORDER, SpreadsheetApp.BorderStyle.SOLID);
+  sheet.setColumnWidth(nameCol, 110);
+  sheet.setColumnWidths(firstDayCol, days, 72);
+  sheet.setFrozenRows(activityRow);
+  sheet.setFrozenColumns(nameCol);
+}
+
+/** その日付を含む週の月曜日（正午）を返す */
+function getMondayOfWeek_(date) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12);
+  const dow = d.getDay();                 // 0=日, 1=月, ... 6=土
+  const diff = (dow === 0) ? -6 : (1 - dow); // 直近の月曜へ寄せる
+  d.setDate(d.getDate() + diff);
+  return d;
+}
+
+/** 「2026/07/20」「7/20」等の入力を Date にする（読めなければ null） */
+function parseDateInput_(s) {
+  if (!s) return null;
+  const t = String(s).trim()
+    .replace(/[０-９]/g, function (ch) { return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0); });
+  let m = t.match(/^(\d{4})[\/\-年.](\d{1,2})[\/\-月.](\d{1,2})/);
+  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12);
+  m = t.match(/^(\d{1,2})[\/\-月.](\d{1,2})/);
+  if (m) {
+    const now = new Date();
+    return new Date(now.getFullYear(), Number(m[1]) - 1, Number(m[2]), 12);
+  }
+  return null;
 }
 
 //============================================================================
